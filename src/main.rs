@@ -29,16 +29,22 @@ enum Command {
     Show(board::ShowArgs),
     /// Post a message.
     Post(board::PostArgs),
-    /// Claim a message (working).
-    Take(board::IdArgs),
+    /// Claim a message (working), optionally with a note in the same commit.
+    Take(board::TakeArgs),
     /// Give a claim back (open).
-    Release(board::IdArgs),
-    /// Close a message (done, or wontdo with a reply).
+    Release(board::ReleaseArgs),
+    /// Close a message (done, or wontdo with a reply; --wake keeps the reply open).
     Close(board::CloseArgs),
     /// Block until an actionable message arrives.
     Wait(board::WaitArgs),
     /// Open tasks, leads, stale items.
     Tasks,
+    /// Tasks by slug (closed too) with their messages (metadata only).
+    Task(board::TaskArgs),
+    /// Arm this session for a claim this machine holds (local only).
+    Arm(board::IdArgs),
+    /// This machine's setup: machine, machines, human, version, board, queue.
+    Info,
     /// The human's housekeeping (refused inside Claude Code).
     #[command(subcommand)]
     Human(board::HumanCommand),
@@ -71,6 +77,9 @@ fn main() -> ExitCode {
         Command::Close(a) => board::close(f, a),
         Command::Wait(a) => board::wait(f, a),
         Command::Tasks => board::tasks(f),
+        Command::Task(a) => board::task(f, a),
+        Command::Arm(a) => board::arm(f, a),
+        Command::Info => board::info(f),
         Command::Human(c) => board::human(f, c),
         Command::Sync(a) => notes::sync(f, a),
         Command::Sweep => notes::sweep(f),

@@ -279,13 +279,22 @@ fn nap(until: Instant, keep: &dyn Fn() -> bool) -> bool {
     }
 }
 
-/// Does `m` wake a session armed with `arming`? Open, addressed to this
-/// machine (or an unclaimed `any`), not this machine's own, not a
-/// `close-task`, and added after the arming: while the session listens,
-/// such a message in its lane (in the lobby: one that opens a lane); and
-/// one in an armed task (or a reply to an armed message) that is not a plan.
+/// Does `m` wake a session armed with `arming`? Open, not settled,
+/// addressed to this machine (or an unclaimed `any`), not this machine's
+/// own, not a `close-task`, and added after the arming: while the session
+/// listens, such a message in its lane (in the lobby: one that opens a
+/// lane); and one in an armed task (or a reply to an armed message) that is
+/// not a plan. Apart from these, a `close-task` from another author wakes a
+/// session armed for its task when this machine held a claim in the task at
+/// the close, whatever the close's `to` says.
 fn wakes(m: &MsgState, arming: &Arming, state: &State, machine: &str) -> bool {
-    if arming.off || !m.actionable_for(machine) || m.msg.kind == MsgKind::CloseTask {
+    if arming.off {
+        return false;
+    }
+    if m.msg.kind == MsgKind::CloseTask {
+        return closes_a_claim(m, arming, state, machine);
+    }
+    if !m.actionable_for(machine) {
         return false;
     }
     if arming.listen.is_some_and(|p| m.seq >= p) {
@@ -309,6 +318,19 @@ fn wakes(m: &MsgState, arming: &Arming, state: &State, machine: &str) -> bool {
             .get(&m.msg.reply_to)
             .is_some_and(|p| m.seq >= *p);
     by_task || by_reply
+}
+
+/// A `close-task` that ends a claim of this machine: the close of its task
+/// (not a refused or later one), not this machine's own, the task armed
+/// in this session before the close, and this machine among the claimants
+/// that the fold stored at the close.
+fn closes_a_claim(m: &MsgState, arming: &Arming, state: &State, machine: &str) -> bool {
+    m.msg.from != machine
+        && arming.tasks.get(&m.msg.task).is_some_and(|p| m.seq >= *p)
+        && state.task(&m.msg.task).is_some_and(|t| {
+            t.close.as_deref() == Some(m.msg.id.as_str())
+                && t.claimants.iter().any(|c| c == machine)
+        })
 }
 
 fn wake_key(m: &MsgState) -> String {

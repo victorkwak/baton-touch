@@ -1,4 +1,5 @@
-//! Board commands: inbox, show, post, take, release, close, wait, tasks, human.
+//! Board commands: inbox, show, post, take, release, close, wait, tasks,
+//! task, arm, info, human.
 //! Owner: agent A (`docs/plan.md`). Behaviour: `docs/design.md`, "Commands".
 //!
 //! Only `show` prints subject or body text, and only inside the nonce fence.
@@ -22,7 +23,7 @@ use crate::record::{
     now, random_u64,
 };
 use crate::secrets;
-use crate::store::Store;
+use crate::store::{Checked, Store};
 
 #[derive(Debug, Args)]
 pub struct InboxArgs {
@@ -42,6 +43,20 @@ pub struct ShowArgs {
     pub thread: bool,
 }
 
+/// Flags of every board write (`post`, `take`, `release`, `close`).
+#[derive(Debug, Clone, Default, Args)]
+pub struct WriteFlags {
+    /// Check only: run the validation, the secret scan and the board rules
+    /// on the fetched tip, print what would be written, write nothing.
+    /// Exit codes as for the write.
+    #[arg(long)]
+    pub check: bool,
+    /// Do not arm this session for wake-ups (a post about a task this
+    /// session does not work on).
+    #[arg(long)]
+    pub no_arm: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct PostArgs {
     /// A machine, the human, or `any`.
@@ -59,9 +74,18 @@ pub struct PostArgs {
     /// Hand the task's lead to `--to`.
     #[arg(long, conflicts_with = "close_task")]
     pub handover: bool,
-    /// End the task (lead only).
+    /// End the task (lead only). Refused while an open message of the task
+    /// from someone else waits for the lead, unless named by `--ack`.
     #[arg(long)]
     pub close_task: bool,
+    /// A plain message posted already `done`: a note that wakes nobody.
+    /// Needs the network.
+    #[arg(long, conflicts_with_all = ["plan", "handover", "close_task"])]
+    pub note: bool,
+    /// Close message ID (done) in the same commit: one of the task's
+    /// messages to this machine that it has read. Repeatable.
+    #[arg(long = "ack", value_name = "ID")]
+    pub acks: Vec<String>,
     #[arg(long)]
     pub reply_to: Option<String>,
     /// A short reference: `[[note]]` or a URL. Repeatable.
@@ -77,6 +101,8 @@ pub struct PostArgs {
     #[arg(long)]
     pub body_file: Option<std::path::PathBuf>,
     pub subject: String,
+    #[command(flatten)]
+    pub flags: WriteFlags,
 }
 
 #[derive(Debug, Args)]
@@ -85,13 +111,49 @@ pub struct IdArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct TakeArgs {
+    pub id: String,
+    /// Also post this note in the same commit: a reply to the message,
+    /// posted already `done` (it answers a plan without waking anyone).
+    #[arg(long, value_name = "TEXT")]
+    pub note: Option<String>,
+    #[command(flatten)]
+    pub flags: WriteFlags,
+}
+
+#[derive(Debug, Args)]
+pub struct ReleaseArgs {
+    pub id: String,
+    #[command(flatten)]
+    pub flags: WriteFlags,
+}
+
+#[derive(Debug, Args)]
 pub struct CloseArgs {
     pub id: String,
     #[arg(long)]
     pub wontdo: bool,
-    /// Reply posted in the same commit (required with --wontdo).
-    #[arg(short = 'm', long = "message")]
+    /// Reply posted in the same commit (required with --wontdo and --wake).
+    #[arg(short = 'm', long = "message", conflicts_with = "reply_file")]
     pub reply: Option<String>,
+    /// Read the reply from a file (`-` for stdin).
+    #[arg(long = "body-file", value_name = "FILE")]
+    pub reply_file: Option<std::path::PathBuf>,
+    /// The reply stays open, so it wakes the sender (instead of a note).
+    #[arg(long)]
+    pub wake: bool,
+    #[command(flatten)]
+    pub flags: WriteFlags,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    /// Task slugs (closed tasks too).
+    #[arg(required = true, value_name = "SLUG")]
+    pub slugs: Vec<String>,
+    /// Read the local copy of the board; do not fetch.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Args)]
@@ -167,13 +229,27 @@ pub const INBOX_HEADER: &str = "# id\tfrom\tto\ttask\tkind\tstatus\tage\tlane";
 
 /// One `inbox` line: ids and metadata only, never subject or body.
 pub fn inbox_line(m: &MsgState, now: jiff::Timestamp) -> String {
+    inbox_line_as(m, now, m.status.to_string())
+}
+
+/// The status as `show` and `task` print it: `(task closed)` after it
+/// when the message is settled.
+fn status_text(m: &MsgState) -> String {
+    if m.settled {
+        format!("{} (task closed)", m.status)
+    } else {
+        m.status.to_string()
+    }
+}
+
+fn inbox_line_as(m: &MsgState, now: jiff::Timestamp, status: String) -> String {
     [
         m.msg.id.clone(),
         or_dash(&m.msg.from),
         or_dash(&m.msg.to),
         or_dash(&m.msg.task),
         or_dash(m.msg.kind.as_str()),
-        m.status.to_string(),
+        status,
         format_age(age_secs(&m.msg.at, now)),
         or_dash(&m.msg.lane),
     ]
@@ -190,6 +266,7 @@ pub fn inbox_json(m: &MsgState, now: jiff::Timestamp) -> Value {
         "task": m.msg.task,
         "kind": m.msg.kind.as_str(),
         "status": m.status.as_str(),
+        "settled": m.settled,
         "addressee": m.addressee(),
         "reply_to": m.msg.reply_to,
         "at": m.msg.at,
@@ -304,7 +381,7 @@ pub fn show(format: Format, args: ShowArgs) -> Result<()> {
                     .join(",");
                 out!(
                     "{}\t{}\t{}\t{}",
-                    inbox_line(m, now),
+                    inbox_line_as(m, now, status_text(m)),
                     or_dash(&m.msg.reply_to),
                     or_dash(&m.msg.branch),
                     or_dash(&related)
@@ -336,17 +413,26 @@ fn nonce(msgs: &[&MsgState]) -> String {
     }
 }
 
-fn read_body(args: &PostArgs) -> Result<String> {
-    match (&args.body, &args.body_file) {
-        (Some(b), _) => Ok(b.clone()),
+/// A body from `-m TEXT` or `--body-file F` (`-`: stdin); `None` for neither.
+fn body_from(text: Option<&String>, file: Option<&std::path::PathBuf>) -> Result<Option<String>> {
+    match (text, file) {
+        (Some(b), _) => Ok(Some(b.clone())),
         (None, Some(p)) if p.as_os_str() == "-" => {
             let mut s = String::new();
             std::io::stdin().read_to_string(&mut s)?;
-            Ok(s)
+            Ok(Some(s))
         }
         (None, Some(p)) => std::fs::read_to_string(p)
+            .map(Some)
             .map_err(|e| Error::new(Kind::Internal, format!("{}: {e}", p.display()))),
-        (None, None) => crate::fail!(Internal, "post needs -m TEXT or --body-file FILE"),
+        (None, None) => Ok(None),
+    }
+}
+
+fn read_body(args: &PostArgs) -> Result<String> {
+    match body_from(args.body.as_ref(), args.body_file.as_ref())? {
+        Some(b) => Ok(b),
+        None => crate::fail!(Internal, "post needs -m TEXT or --body-file FILE"),
     }
 }
 
@@ -364,21 +450,173 @@ fn scan(fields: &[(&str, &str)], human: &str) -> Result<()> {
     Ok(())
 }
 
-fn print_written(format: Format, command: &str, id: &str, w: &crate::store::Written) {
+/// `json` fields of a write: the id, the commit, queued, and `extra`.
+fn print_written(
+    format: Format,
+    command: &str,
+    id: &str,
+    w: &crate::store::Written,
+    extra: &[(&str, &str)],
+) {
     match format {
-        Format::Json => out!(
-            "{}",
-            envelope(
-                command,
-                json!([{ "id": id, "commit": w.commit, "queued": w.queued }])
-            )
-        ),
+        Format::Json => {
+            let mut item = json!({ "id": id, "commit": w.commit, "queued": w.queued });
+            for (k, v) in extra {
+                item[*k] = json!(v);
+            }
+            out!("{}", envelope(command, json!([item])))
+        }
         Format::Text => out!("{id}"),
+    }
+}
+
+/// The `--check` header: one line per record the write would add.
+const CHECK_HEADER: &str = "# id\trecord\tfrom\tto\ttask\tkind\tlane\tmsg\tstatus";
+
+/// Print what a `--check` found the write would add (nothing was written).
+fn print_checked(format: Format, command: &str, checked: &Checked) {
+    let rows: Vec<[String; 9]> = checked
+        .records
+        .iter()
+        .map(|r| match r {
+            Record::Message(m) => [
+                m.id.clone(),
+                "message".to_owned(),
+                or_dash(&m.from),
+                or_dash(&m.to),
+                or_dash(&m.task),
+                or_dash(m.kind.as_str()),
+                or_dash(&m.lane),
+                or_dash(&m.reply_to),
+                "-".to_owned(),
+            ],
+            Record::Event(Event::Status(e)) => [
+                e.id.clone(),
+                "status".to_owned(),
+                or_dash(&e.by),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                e.msg.clone(),
+                e.status.to_string(),
+            ],
+            Record::Event(Event::Lead(e)) => [
+                e.id.clone(),
+                "lead".to_owned(),
+                or_dash(&e.by),
+                or_dash(&e.lead),
+                or_dash(&e.task),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+            ],
+        })
+        .collect();
+    if checked.queued {
+        eprintln!(
+            "baton: check: the board remote is unreachable; the write would be queued locally"
+        );
+    }
+    match format {
+        Format::Json => {
+            let keys = [
+                "id", "record", "from", "to", "task", "kind", "lane", "msg", "status",
+            ];
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    let mut v = json!({ "check": true, "queued": checked.queued });
+                    for (k, f) in keys.iter().zip(row) {
+                        v[*k] = json!(if f == "-" { "" } else { f.as_str() });
+                    }
+                    v
+                })
+                .collect();
+            out!("{}", envelope(command, Value::Array(items)));
+        }
+        Format::Text => {
+            out!("{CHECK_HEADER}");
+            for row in &rows {
+                out!("{}", row.join("\t"));
+            }
+        }
+    }
+}
+
+/// Write with [`Store::push_cas`], or with `--check` check with
+/// [`Store::check_cas`] and print what would be written (`None`).
+fn write_or_check<F>(
+    format: Format,
+    c: &Ctx,
+    command: &str,
+    flags: &WriteFlags,
+    summary: &str,
+    build: F,
+) -> Result<Option<crate::store::Written>>
+where
+    F: FnMut(&State) -> Result<Vec<Record>>,
+{
+    if flags.check {
+        let checked = c.store.check_cas(summary, build)?;
+        print_checked(format, command, &checked);
+        return Ok(None);
+    }
+    c.store.push_cas(summary, build).map(Some)
+}
+
+/// Arm the session after a write, unless `--no-arm`.
+fn arm_unless(c: &Ctx, flags: &WriteFlags, ids: &[&str]) {
+    if !flags.no_arm {
+        crate::hooks::arm_or_warn(&c.store, ids);
     }
 }
 
 pub fn post(format: Format, args: PostArgs) -> Result<()> {
     post_as(format, args, false)
+}
+
+/// The `--ack` checks at the tip: each message is in the post's task,
+/// addressed to the poster (or an unclaimed `any`), and open or working.
+fn check_acks(state: &State, acks: &[String], task: &str, poster: &str) -> Result<()> {
+    for id in acks {
+        let n = state
+            .message(id)
+            .ok_or_else(|| Error::new(Kind::UnknownId, format!("no message {id}")))?;
+        if n.msg.task != task {
+            crate::fail!(
+                Rule,
+                "rule ack: {id} is in task {}, not in task {}",
+                lane_name(&n.msg.task),
+                lane_name(task)
+            );
+        }
+        let to_poster =
+            n.addressee() == Some(poster) || (n.msg.to == "any" && n.claimed_by.is_none());
+        if !to_poster {
+            crate::fail!(
+                Rule,
+                "rule ack: {id} is addressed to {}, not to {poster}",
+                n.addressee().unwrap_or(&n.msg.to)
+            );
+        }
+        if n.status.is_closed() {
+            crate::fail!(Rule, "rule ack: {id} is {} already", n.status);
+        }
+    }
+    Ok(())
+}
+
+/// The close guard (`close-task-unread`, write time): the open messages of
+/// `task` that wait for the closing lead `lead` (addressed to it, or an
+/// unclaimed `any`) from someone else, and that `acks` does not name.
+fn unread_for_lead<'a>(state: &'a State, task: &str, lead: &str, acks: &[String]) -> Vec<&'a str> {
+    state
+        .messages()
+        .filter(|n| n.msg.task == task && n.actionable_for(lead) && !acks.contains(&n.msg.id))
+        .map(|n| n.msg.id.as_str())
+        .collect()
 }
 
 fn post_as(format: Format, args: PostArgs, allow_secret: bool) -> Result<()> {
@@ -410,8 +648,28 @@ fn post_as(format: Format, args: PostArgs, allow_secret: bool) -> Result<()> {
             "a plan needs --lane: the stream of work the other machine's session picks (`docs/design.md`, \"Lanes\")"
         );
     }
+    if args.note && args.to == c.config.human {
+        crate::fail!(
+            Rule,
+            "rule human-message: a note to {} cannot be posted done; post it without --note",
+            c.config.human
+        );
+    }
     let body = read_body(&args)?;
     let reply_to = args.reply_to.as_deref().map(norm_id).transpose()?;
+    let mut acks: Vec<String> = Vec::new();
+    for a in &args.acks {
+        let id = norm_id(a)?;
+        if !acks.contains(&id) {
+            acks.push(id);
+        }
+    }
+    // The `done` events of `--ack` get their ids first, so they sort before
+    // the message in the commit (the board accepts either order).
+    let ack_events: Vec<Record> = acks
+        .iter()
+        .map(|id| status_event(&c.who, id, Status::Done))
+        .collect();
     let msg = Message {
         id: new_id(),
         at: now(),
@@ -428,6 +686,10 @@ fn post_as(format: Format, args: PostArgs, allow_secret: bool) -> Result<()> {
         body,
     };
     msg.validate()?;
+    // `--note`: the author's own `done`, after the message in id order.
+    let note_done = args
+        .note
+        .then(|| status_event(&c.who, &msg.id, Status::Done));
     if !allow_secret {
         let related = msg.related.join(" ");
         scan(
@@ -445,7 +707,8 @@ fn post_as(format: Format, args: PostArgs, allow_secret: bool) -> Result<()> {
         MsgKind::Plain => format!("post {}", msg.id),
         k => format!("{} {} (task {})", k.as_str(), msg.id, msg.task),
     };
-    let w = c.store.push_cas(&summary, |state| {
+    let poster = c.who.from().to_owned();
+    let w = write_or_check(format, &c, "post", &args.flags, &summary, |state| {
         // The task's lane, else the replied message's: filled in when
         // `--lane` is left out, refused when it differs.
         let mut m = msg.clone();
@@ -459,10 +722,34 @@ fn post_as(format: Format, args: PostArgs, allow_secret: bool) -> Result<()> {
                 _ => m.lane = want.to_owned(),
             }
         }
-        Ok(vec![Record::Message(m)])
+        check_acks(state, &acks, &m.task, &poster)?;
+        // The close guard: a check of this command at the tip (again after
+        // a lost race), not a board rule, so old records fold as before.
+        if kind == MsgKind::CloseTask
+            && !c.who.is_human()
+            && state
+                .task(&m.task)
+                .is_some_and(|t| !t.closed && t.lead == poster)
+        {
+            let unread = unread_for_lead(state, &m.task, &poster, &acks);
+            if !unread.is_empty() {
+                crate::fail!(
+                    Rule,
+                    "rule close-task-unread: task {} has open message(s) for {poster} from another author: {}; read each (`baton show <id>`), then close again with --ack <id> for each",
+                    m.task,
+                    unread.join(", ")
+                );
+            }
+        }
+        let mut recs = ack_events.clone();
+        recs.push(Record::Message(m));
+        recs.extend(note_done.clone());
+        Ok(recs)
     })?;
-    crate::hooks::arm_or_warn(&c.store, &[&msg.id, &msg.reply_to]);
-    print_written(format, "post", &msg.id, &w);
+    if let Some(w) = w {
+        arm_unless(&c, &args.flags, &[&msg.id, &msg.reply_to]);
+        print_written(format, "post", &msg.id, &w, &[]);
+    }
     Ok(())
 }
 
@@ -476,28 +763,113 @@ fn status_event(who: &Who, id: &str, status: Status) -> Record {
     }))
 }
 
-fn set_status(format: Format, c: &Ctx, command: &str, id: &str, status: Status) -> Result<()> {
+/// A plain reply to message `to_id` (its task, its lane), posted by this
+/// session, with id `id`.
+fn reply_message(
+    c: &Ctx,
+    state: &State,
+    to_id: &str,
+    id: &str,
+    at: &str,
+    subject: String,
+    body: &str,
+) -> Result<Message> {
+    let orig = state
+        .message(to_id)
+        .ok_or_else(|| Error::new(Kind::UnknownId, format!("no message {to_id}")))?;
+    let reply = Message {
+        id: id.to_owned(),
+        at: at.to_owned(),
+        from: c.who.from().to_owned(),
+        to: orig.msg.from.clone(),
+        lane: state
+            .lane_for(MsgKind::Plain, &orig.msg.task, to_id)
+            .unwrap_or_default()
+            .to_owned(),
+        task: orig.msg.task.clone(),
+        kind: MsgKind::Plain,
+        reply_to: to_id.to_owned(),
+        related: Vec::new(),
+        branch: String::new(),
+        session: c.who.session().to_owned(),
+        subject,
+        body: body.to_owned(),
+    };
+    reply.validate()?;
+    Ok(reply)
+}
+
+fn set_status(
+    format: Format,
+    c: &Ctx,
+    command: &str,
+    id: &str,
+    status: Status,
+    flags: &WriteFlags,
+) -> Result<()> {
     let id = norm_id(id)?;
     let _lock = c.store.lock()?;
     let ev = status_event(&c.who, &id, status);
-    let w = c
-        .store
-        .push_cas(&format!("{command} {id}"), |_| Ok(vec![ev.clone()]))?;
-    if status == Status::Working {
-        crate::hooks::arm_or_warn(&c.store, &[&id]);
+    let w = write_or_check(
+        format,
+        c,
+        command,
+        flags,
+        &format!("{command} {id}"),
+        |_| Ok(vec![ev.clone()]),
+    )?;
+    if let Some(w) = w {
+        if status == Status::Working {
+            arm_unless(c, flags, &[&id]);
+        }
+        print_written(format, command, &id, &w, &[]);
     }
-    print_written(format, command, &id, &w);
     Ok(())
 }
 
-pub fn take(format: Format, args: IdArgs) -> Result<()> {
+pub fn take(format: Format, args: TakeArgs) -> Result<()> {
     let c = ctx()?;
-    set_status(format, &c, "take", &args.id, Status::Working)
+    let Some(text) = &args.note else {
+        return set_status(format, &c, "take", &args.id, Status::Working, &args.flags);
+    };
+    let id = norm_id(&args.id)?;
+    if text.trim().is_empty() {
+        crate::fail!(Internal, "--note needs a text");
+    }
+    scan(&[("note", text)], &c.config.human)?;
+    let _lock = c.store.lock()?;
+    // Ids in write order: the claim, the note, then the note's own `done`.
+    let ev = status_event(&c.who, &id, Status::Working);
+    let note_id = new_id();
+    let note_done = status_event(&c.who, &note_id, Status::Done);
+    let at = now();
+    let w = write_or_check(
+        format,
+        &c,
+        "take",
+        &args.flags,
+        &format!("take {id} (note {note_id})"),
+        |state| {
+            let note = reply_message(&c, state, &id, &note_id, &at, format!("taken: {id}"), text)?;
+            // A note to the human stays open: only the human closes those.
+            let to_human = note.to == c.config.human;
+            let mut recs = vec![ev.clone(), Record::Message(note)];
+            if !to_human {
+                recs.push(note_done.clone());
+            }
+            Ok(recs)
+        },
+    )?;
+    if let Some(w) = w {
+        arm_unless(&c, &args.flags, &[&id, &note_id]);
+        print_written(format, "take", &id, &w, &[("note", &note_id)]);
+    }
+    Ok(())
 }
 
-pub fn release(format: Format, args: IdArgs) -> Result<()> {
+pub fn release(format: Format, args: ReleaseArgs) -> Result<()> {
     let c = ctx()?;
-    set_status(format, &c, "release", &args.id, Status::Open)
+    set_status(format, &c, "release", &args.id, Status::Open, &args.flags)
 }
 
 pub fn close(format: Format, args: CloseArgs) -> Result<()> {
@@ -512,13 +884,21 @@ fn close_with(format: Format, c: &Ctx, args: CloseArgs) -> Result<()> {
     } else {
         Status::Done
     };
-    if args.wontdo && args.reply.as_deref().is_none_or(|r| r.trim().is_empty()) {
+    let reply = body_from(args.reply.as_ref(), args.reply_file.as_ref())?;
+    let empty = reply.as_deref().is_none_or(|r| r.trim().is_empty());
+    if args.wontdo && empty {
         crate::fail!(
             Rule,
-            "rule wontdo-reply: --wontdo needs a reply (-m REPLY), posted in the same commit"
+            "rule wontdo-reply: --wontdo needs a reply (-m REPLY or --body-file F), posted in the same commit"
         );
     }
-    if let Some(r) = &args.reply {
+    if args.wake && empty {
+        crate::fail!(
+            Internal,
+            "--wake needs a reply (-m REPLY or --body-file F): the reply is what wakes the sender"
+        );
+    }
+    if let Some(r) = &reply {
         scan(&[("reply", r)], &c.config.human)?;
     }
     let _lock = c.store.lock()?;
@@ -526,48 +906,47 @@ fn close_with(format: Format, c: &Ctx, args: CloseArgs) -> Result<()> {
     let reply_id = new_id();
     // With `done`, the reply is a note, not a request: it is posted already
     // `done`, so it never wakes the other side (no ping-pong of closing
-    // notes). A `wontdo` reply stays open: the sender must decide what to
-    // do with refused work. A reply to the human stays open: only the
-    // human closes those.
+    // notes). `--wake` keeps it open, so it wakes the sender. A `wontdo`
+    // reply stays open: the sender must decide what to do with refused
+    // work. A reply to the human stays open: only the human closes those.
     let reply_done = status_event(&c.who, &reply_id, Status::Done);
     let at = now();
-    let w = c
-        .store
-        .push_cas(&format!("close {id} ({status})"), |state| {
+    let w = write_or_check(
+        format,
+        c,
+        "close",
+        &args.flags,
+        &format!("close {id} ({status})"),
+        |state| {
             let mut recs = vec![ev.clone()];
-            if let Some(text) = &args.reply {
-                let orig = state
-                    .message(&id)
-                    .ok_or_else(|| Error::new(Kind::UnknownId, format!("no message {id}")))?;
-                let reply = Message {
-                    id: reply_id.clone(),
-                    at: at.clone(),
-                    from: c.who.from().to_owned(),
-                    to: orig.msg.from.clone(),
-                    lane: state
-                        .lane_for(MsgKind::Plain, &orig.msg.task, &id)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    task: orig.msg.task.clone(),
-                    kind: MsgKind::Plain,
-                    reply_to: id.clone(),
-                    related: Vec::new(),
-                    branch: String::new(),
-                    session: c.who.session().to_owned(),
-                    subject: format!("{status}: {id}"),
-                    body: text.clone(),
-                };
-                reply.validate()?;
-                let to_human = reply.to == c.config.human;
-                recs.push(Record::Message(reply));
-                if status == Status::Done && !to_human {
+            if let Some(text) = &reply {
+                let r = reply_message(
+                    c,
+                    state,
+                    &id,
+                    &reply_id,
+                    &at,
+                    format!("{status}: {id}"),
+                    text,
+                )?;
+                let to_human = r.to == c.config.human;
+                recs.push(Record::Message(r));
+                if status == Status::Done && !to_human && !args.wake {
                     recs.push(reply_done.clone());
                 }
             }
             Ok(recs)
-        })?;
-    crate::hooks::arm_or_warn(&c.store, &[&id, &reply_id]);
-    print_written(format, "close", &id, &w);
+        },
+    )?;
+    if let Some(w) = w {
+        arm_unless(c, &args.flags, &[&id, &reply_id]);
+        let extra: &[(&str, &str)] = if reply.is_some() {
+            &[("reply", &reply_id)]
+        } else {
+            &[]
+        };
+        print_written(format, "close", &id, &w, extra);
+    }
     Ok(())
 }
 
@@ -706,6 +1085,185 @@ pub fn tasks(format: Format) -> Result<()> {
     Ok(())
 }
 
+/// `task`: tasks by slug, closed ones too, with their messages (metadata).
+pub fn task(format: Format, args: TaskArgs) -> Result<()> {
+    let mut slugs: Vec<&str> = Vec::new();
+    for s in &args.slugs {
+        crate::record::check_task(s)?;
+        if !slugs.contains(&s.as_str()) {
+            slugs.push(s);
+        }
+    }
+    let c = ctx()?;
+    let _lock = c.store.lock()?;
+    if !args.offline {
+        c.store.fetch_or_warn()?;
+    }
+    let snap = c.store.read()?;
+    warn_rejected(&snap.state);
+    let now = jiff::Timestamp::now();
+    let found: Vec<(&crate::board::TaskState, Vec<&MsgState>)> = slugs
+        .iter()
+        .filter_map(|s| snap.state.task(s))
+        .map(|t| {
+            let msgs = snap
+                .state
+                .messages()
+                .filter(|m| m.msg.task == t.task)
+                .collect();
+            (t, msgs)
+        })
+        .collect();
+    let related = |t: &crate::board::TaskState| {
+        snap.state
+            .message(&t.plan)
+            .map(|p| p.msg.related.clone())
+            .unwrap_or_default()
+    };
+    match format {
+        Format::Json => {
+            let items: Vec<Value> = found
+                .iter()
+                .map(|(t, msgs)| {
+                    json!({
+                        "task": t.task,
+                        "lead": t.lead,
+                        "lane": t.lane,
+                        "plan": t.plan,
+                        "closed": t.closed,
+                        "close": t.close.clone().unwrap_or_default(),
+                        "claimants": t.claimants,
+                        "related": related(t),
+                        "messages": msgs.iter().map(|m| inbox_json(m, now)).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            out!("{}", envelope("task", Value::Array(items)));
+        }
+        Format::Text => {
+            for (t, msgs) in &found {
+                let rel = related(t).iter().map(|r| field(r)).collect::<Vec<_>>();
+                out!("# task\tlead\tlane\tplan\tclosed\tclose\trelated");
+                out!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    t.task,
+                    t.lead,
+                    lane_name(&t.lane),
+                    t.plan,
+                    if t.closed { "yes" } else { "no" },
+                    or_dash(t.close.as_deref().unwrap_or("")),
+                    or_dash(&rel.join(","))
+                );
+                out!("{INBOX_HEADER}\treply_to\tsettled");
+                for m in msgs {
+                    out!(
+                        "{}\t{}\t{}",
+                        inbox_line(m, now),
+                        or_dash(&m.msg.reply_to),
+                        if m.settled { "yes" } else { "no" }
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `arm <id>`: local only. Arm this session for the task of a message that
+/// this machine holds `working` (a new session takes over a claim).
+pub fn arm(format: Format, args: IdArgs) -> Result<()> {
+    let id = norm_id(&args.id)?;
+    if !crate::identity::is_agent() || crate::hooks::env_keys().is_empty() {
+        crate::fail!(
+            Internal,
+            "`baton arm` is for an agent session inside Claude Code"
+        );
+    }
+    let c = ctx()?;
+    let _lock = c.store.lock()?;
+    c.store.fetch_or_warn()?;
+    let snap = c.store.read()?;
+    let Some(m) = snap.state.message(&id) else {
+        crate::fail!(UnknownId, "no message {id}");
+    };
+    let machine = c.who.machine();
+    if m.settled {
+        crate::fail!(
+            Rule,
+            "rule arm: {id} is settled: its task {} is closed",
+            m.msg.task
+        );
+    }
+    if m.status != Status::Working {
+        crate::fail!(
+            Rule,
+            "rule arm: {id} is {}; only a working claim is armed (take it instead)",
+            m.status
+        );
+    }
+    if m.addressee() != Some(machine) {
+        crate::fail!(
+            Rule,
+            "rule arm: {id} is held by {}, not by {machine}",
+            m.addressee().unwrap_or("-")
+        );
+    }
+    crate::hooks::arm(&c.store, &[&id])?;
+    match format {
+        Format::Json => out!(
+            "{}",
+            envelope(
+                "arm",
+                json!([{ "id": id, "task": m.msg.task, "armed": true }])
+            )
+        ),
+        Format::Text => out!("{id}"),
+    }
+    Ok(())
+}
+
+/// `info`: this machine's baton setup, for tools that call `baton`.
+pub fn info(format: Format) -> Result<()> {
+    let config = Config::load()?;
+    let path = std::path::absolute(config.board_clone()?)?;
+    let queued = if path.join(".git").exists() {
+        let store = Store::open(&config, "")?;
+        let _lock = store.lock()?;
+        store.read()?.queued
+    } else {
+        0
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    match format {
+        Format::Json => out!(
+            "{}",
+            envelope(
+                "info",
+                json!([{
+                    "machine": config.machine,
+                    "machines": config.machines,
+                    "human": config.human,
+                    "version": version,
+                    "board": config.board,
+                    "board_path": path,
+                    "queued": queued,
+                }])
+            )
+        ),
+        Format::Text => {
+            out!("# machine\tmachines\thuman\tversion\tboard_path\tqueued");
+            out!(
+                "{}\t{}\t{}\t{version}\t{}\t{queued}",
+                config.machine,
+                config.machines.join(","),
+                config.human,
+                field(&path.to_string_lossy())
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn human(format: Format, cmd: HumanCommand) -> Result<()> {
     if crate::identity::is_agent() || !std::io::stdin().is_terminal() {
         crate::fail!(
@@ -720,7 +1278,14 @@ pub fn human(format: Format, cmd: HumanCommand) -> Result<()> {
     match cmd {
         HumanCommand::Post { post, allow_secret } => post_as(format, post, allow_secret),
         HumanCommand::Close(args) => close_with(format, &c, args),
-        HumanCommand::Release(args) => set_status(format, &c, "release", &args.id, Status::Open),
+        HumanCommand::Release(args) => set_status(
+            format,
+            &c,
+            "release",
+            &args.id,
+            Status::Open,
+            &WriteFlags::default(),
+        ),
         HumanCommand::Handover { task, to } => {
             if !c.config.machines.contains(&to) {
                 crate::fail!(Internal, "{to:?} is not a machine in the config");
@@ -737,7 +1302,7 @@ pub fn human(format: Format, cmd: HumanCommand) -> Result<()> {
             let w = c
                 .store
                 .push_cas(&format!("lead {task}"), |_| Ok(vec![ev.clone()]))?;
-            print_written(format, "human handover", &id, &w);
+            print_written(format, "human handover", &id, &w, &[]);
             Ok(())
         }
         HumanCommand::CloseTask { task } => {
@@ -765,7 +1330,7 @@ pub fn human(format: Format, cmd: HumanCommand) -> Result<()> {
                     body: String::new(),
                 })])
             })?;
-            print_written(format, "human close-task", &id, &w);
+            print_written(format, "human close-task", &id, &w, &[]);
             Ok(())
         }
     }

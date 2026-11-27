@@ -38,6 +38,13 @@ pub struct MsgState {
     pub commit: String,
     /// Ids of messages whose `reply_to` is this one, in board order.
     pub replies: Vec<String>,
+    /// Settled by its task's `close-task` (a view, not a status): the
+    /// message is at or before the close and not addressed to the human.
+    /// A settled message is not actionable.
+    pub settled: bool,
+    /// A plain message, not a reply, posted in an open planned task by the
+    /// task's lead at that position: a later handoff (it can open a lane).
+    pub lead_handoff: bool,
 }
 
 impl MsgState {
@@ -51,9 +58,10 @@ impl MsgState {
     }
 
     /// Is this message addressed to `machine` and waiting for it? Open,
-    /// not its own, and `to` is the machine or an unclaimed `any`.
+    /// not settled, not its own, and `to` is the machine or an unclaimed `any`.
     pub fn actionable_for(&self, machine: &str) -> bool {
         self.status == Status::Open
+            && !self.settled
             && self.msg.from != machine
             && (self.msg.to == machine || (self.msg.to == "any" && self.claimed_by.is_none()))
     }
@@ -68,6 +76,12 @@ pub struct TaskState {
     /// The plan's lane; every message in the task carries it.
     pub lane: String,
     pub closed: bool,
+    /// The task's `close-task` message, once closed.
+    pub close: Option<String>,
+    /// Machines that held a `working` message of the task when its
+    /// `close-task` applied (stored then: later status events change the
+    /// present status). The close wakes their armed sessions.
+    pub claimants: Vec<String>,
     /// `repo:branch` keys handed over within this task.
     pub branches: Vec<String>,
 }
@@ -289,20 +303,25 @@ impl State {
     }
 
     /// Does `m` open its lane for `machine`? It is new work in a lane (a
-    /// plan, or a message that is neither a reply nor in a planned task),
-    /// with no other open or working message for `machine` in that lane
-    /// before it. A listening session in the lobby wakes only for these. A
-    /// reply never opens a lane: on the lead's side, it belongs to the
-    /// session armed for its task.
+    /// plan, a message that is neither a reply nor in a planned task, or a
+    /// later handoff: a non-reply by the task's lead), with no other open or
+    /// working message for `machine` in that lane before it. Settled
+    /// messages do not count. A listening session in the lobby wakes only
+    /// for these. A reply never opens a lane: on the lead's side, it belongs
+    /// to the session armed for its task; nor does a follower's non-reply.
     pub fn opens_lane(&self, m: &MsgState, machine: &str) -> bool {
         let new_work = m.msg.reply_to.is_empty()
-            && (m.msg.kind == MsgKind::Plan || !self.tasks.contains_key(&m.msg.task));
+            && (m.msg.kind == MsgKind::Plan
+                || !self.tasks.contains_key(&m.msg.task)
+                || m.lead_handoff);
         new_work
+            && !m.settled
             && !m.msg.lane.is_empty()
             && !self.messages().any(|n| {
                 n.seq < m.seq
                     && n.msg.lane == m.msg.lane
                     && !n.status.is_closed()
+                    && !n.settled
                     && n.msg.from != machine
                     && (n.msg.to == machine
                         || (n.msg.to == "any"
@@ -477,6 +496,13 @@ impl State {
                 {
                     parent.replies.push(m.id.clone());
                 }
+                let lead_handoff = m.kind == MsgKind::Plain
+                    && m.reply_to.is_empty()
+                    && self
+                        .tasks
+                        .get(&m.task)
+                        .is_some_and(|t| !t.closed && t.lead == m.from);
+                let mut closes = false;
                 match m.kind {
                     MsgKind::Plain => {}
                     MsgKind::Plan => {
@@ -488,6 +514,8 @@ impl State {
                                 lead: m.from.clone(),
                                 lane: m.lane.clone(),
                                 closed: false,
+                                close: None,
+                                claimants: Vec::new(),
                                 branches: Vec::new(),
                             },
                         );
@@ -504,11 +532,7 @@ impl State {
                             }
                         }
                     }
-                    MsgKind::CloseTask => {
-                        if let Some(t) = self.tasks.get_mut(&m.task) {
-                            t.closed = true;
-                        }
-                    }
+                    MsgKind::CloseTask => closes = self.tasks.contains_key(&m.task),
                 }
                 self.order.push(m.id.clone());
                 self.msgs.insert(
@@ -521,8 +545,13 @@ impl State {
                         seq,
                         commit: commit.to_owned(),
                         replies: Vec::new(),
+                        settled: false,
+                        lead_handoff,
                     },
                 );
+                if closes {
+                    self.close_task(&m.task, &m.id);
+                }
             }
             Record::Event(Event::Status(e)) => {
                 let human = self.is_human(&e.by);
@@ -553,10 +582,38 @@ impl State {
         }
     }
 
+    /// Apply a `close-task` (already added as message `close`): close the
+    /// task, note who held a claim in it, and settle every message of the
+    /// task so far (the close itself too), except those to the human.
+    fn close_task(&mut self, task: &str, close: &str) {
+        let mut claimants: Vec<String> = Vec::new();
+        for id in &self.order {
+            let ms = self.msgs.get_mut(id).expect("ordered ids exist");
+            if ms.msg.task != task {
+                continue;
+            }
+            if ms.status == Status::Working
+                && let Some(a) = ms.addressee()
+                && !claimants.iter().any(|c| c == a)
+            {
+                claimants.push(a.to_owned());
+            }
+            if ms.msg.to != self.human {
+                ms.settled = true;
+            }
+        }
+        if let Some(t) = self.tasks.get_mut(task) {
+            t.closed = true;
+            t.close = Some(close.to_owned());
+            t.claimants = claimants;
+        }
+    }
+
     /// `inbox`: for `machine`, open messages waiting for it and its own
     /// `working` claims; with `all`, every open or working message.
     pub fn inbox(&self, machine: &str, all: bool) -> Vec<&MsgState> {
         self.messages()
+            .filter(|m| !m.settled)
             .filter(|m| {
                 if all {
                     !m.status.is_closed()
@@ -835,10 +892,172 @@ mod tests {
         let answer = in_lane(reply("laptop", &b.ms(&plan)), "ios");
         b.post(&answer).unwrap();
         assert!(!b.state.opens_lane(&b.ms(&answer), "ws"));
-        // Nor is a later message in the planned task.
+        // Nor is a later message in the planned task from the follower,
+        // even with nothing else open for ws in the lane.
         let more = in_lane(msg("laptop", "ws", "t1", MsgKind::Plain), "ios");
         b.post(&more).unwrap();
         assert!(!b.state.opens_lane(&b.ms(&more), "ws"));
+        b.commit(vec![status("ws", &answer.id, Status::Done)])
+            .unwrap();
+        b.commit(vec![status("ws", &more.id, Status::Done)])
+            .unwrap();
+        let again = in_lane(msg("laptop", "ws", "t1", MsgKind::Plain), "ios");
+        b.post(&again).unwrap();
+        assert!(!b.state.opens_lane(&b.ms(&again), "ws"));
+        // A later handoff by the lead (a non-reply) is new work, but only
+        // while nothing else is open for the follower in the lane.
+        let re = in_lane(msg("ws", "laptop", "t1", MsgKind::Plain), "ios");
+        b.post(&re).unwrap();
+        assert!(
+            !b.state.opens_lane(&b.ms(&re), "laptop"),
+            "the plan is open"
+        );
+        b.commit(vec![status("laptop", &plan.id, Status::Done)])
+            .unwrap();
+        assert!(b.state.opens_lane(&b.ms(&re), "laptop"));
+        let re2 = in_lane(msg("ws", "laptop", "t1", MsgKind::Plain), "ios");
+        b.post(&re2).unwrap();
+        assert!(!b.state.opens_lane(&b.ms(&re2), "laptop"), "re is open");
+        // The lead's reply is not a handoff.
+        let r = in_lane(reply("ws", &b.ms(&again)), "ios");
+        b.post(&r).unwrap();
+        assert!(!b.ms(&r).lead_handoff);
+        // The lead counts at the message's position: after a handover, the
+        // old lead's non-reply is not a handoff.
+        let h = in_lane(msg("ws", "laptop", "t1", MsgKind::Handover), "ios");
+        b.post(&h).unwrap();
+        let old = in_lane(msg("ws", "laptop", "t1", MsgKind::Plain), "ios");
+        b.post(&old).unwrap();
+        assert!(!b.ms(&old).lead_handoff);
+        assert!(b.ms(&re).lead_handoff, "earlier handoffs keep it");
+    }
+
+    #[test]
+    fn close_task_settles_the_tasks_messages() {
+        let mut b = Board::new();
+        let plan = in_lane(msg("ws", "laptop", "t", MsgKind::Plan), "ios");
+        b.post(&plan).unwrap();
+        let ans = in_lane(reply("laptop", &b.ms(&plan)), "ios");
+        b.post(&ans).unwrap();
+        let ask = in_lane(msg("laptop", HUMAN, "t", MsgKind::Plain), "ios");
+        b.post(&ask).unwrap();
+        let other = in_lane(msg("ws", "laptop", "u", MsgKind::Plan), "web");
+        b.post(&other).unwrap();
+        b.commit(vec![status("laptop", &plan.id, Status::Working)])
+            .unwrap();
+        // The lead closes over an open message to itself: a board rule
+        // never refuses that (the guard is write-time, in `post`).
+        let close = in_lane(msg("ws", "laptop", "t", MsgKind::CloseTask), "ios");
+        b.post(&close).unwrap();
+        let t = b.state.task("t").unwrap();
+        assert!(t.closed);
+        assert_eq!(t.close.as_deref(), Some(close.id.as_str()));
+        assert_eq!(t.claimants, ["laptop"]);
+        for m in [&plan, &ans, &close] {
+            assert!(b.ms(m).settled, "{}", m.subject);
+            assert!(!b.ms(m).actionable_for("laptop") && !b.ms(m).actionable_for("ws"));
+        }
+        assert!(!b.ms(&ask).settled, "a message to the human is not settled");
+        assert!(!b.ms(&other).settled, "another task");
+        let ids = |v: Vec<&MsgState>| v.iter().map(|m| m.msg.id.clone()).collect::<Vec<_>>();
+        assert!(ids(b.state.inbox("ws", false)).is_empty());
+        assert_eq!(
+            ids(b.state.inbox("laptop", false)),
+            std::slice::from_ref(&other.id)
+        );
+        assert_eq!(
+            ids(b.state.inbox("ws", true)),
+            [ask.id.clone(), other.id.clone()]
+        );
+        // Status events on settled messages stay legal; the claim released
+        // after the close still counts as a claimant.
+        b.commit(vec![status("laptop", &plan.id, Status::Open)])
+            .unwrap();
+        assert_eq!(b.state.task("t").unwrap().claimants, ["laptop"]);
+        b.commit(vec![status("ws", &ans.id, Status::Done)]).unwrap();
+        // A message posted after the close is not settled.
+        let late = in_lane(msg("laptop", "ws", "t", MsgKind::Plain), "ios");
+        b.post(&late).unwrap();
+        assert!(!b.ms(&late).settled && b.ms(&late).actionable_for("ws"));
+        assert!(!b.ms(&late).lead_handoff);
+        // A close after all work is done has no claimants.
+        let p2 = in_lane(msg("ws", "laptop", "v", MsgKind::Plan), "ios");
+        b.post(&p2).unwrap();
+        b.commit(vec![status("laptop", &p2.id, Status::Done)])
+            .unwrap();
+        b.post(&in_lane(
+            msg("ws", "laptop", "v", MsgKind::CloseTask),
+            "ios",
+        ))
+        .unwrap();
+        assert!(b.state.task("v").unwrap().claimants.is_empty());
+    }
+
+    /// The `trial-1` case: a board written by 0.2.x, with a close-task made
+    /// over an open message to the lead, folds as closed (no rule rejects
+    /// it), and the open message is settled.
+    #[test]
+    fn a_close_over_an_open_message_from_0_2_folds_as_closed() {
+        let plan = in_lane(msg("ws", "laptop", "trial-1", MsgKind::Plan), "x");
+        let mut ans = in_lane(msg("laptop", "ws", "trial-1", MsgKind::Plain), "x");
+        ans.reply_to = plan.id.clone();
+        let close = in_lane(msg("ws", "laptop", "trial-1", MsgKind::CloseTask), "x");
+        let recs = [
+            Record::Message(plan.clone()),
+            status("laptop", &plan.id, Status::Done),
+            Record::Message(ans.clone()),
+            Record::Message(close.clone()),
+        ];
+        let located: Vec<Located> = recs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Located {
+                record: r.clone(),
+                commit: format!("c{i}"),
+                seq: i,
+            })
+            .collect();
+        let s = State::fold(HUMAN, &located);
+        assert!(s.rejected.is_empty(), "{:?}", s.rejected);
+        assert!(s.task("trial-1").unwrap().closed);
+        let a = s.message(&ans.id).unwrap();
+        assert_eq!(a.status, Status::Open);
+        assert!(a.settled && !a.actionable_for("ws"));
+        assert!(s.inbox("ws", false).is_empty());
+    }
+
+    /// `post --ack` writes `done` events in the commit of a close-task.
+    /// Whichever order their ids sort in, the commit is accepted and leaves
+    /// the same state.
+    #[test]
+    fn acks_in_a_close_commit_in_either_order() {
+        for acks_first in [true, false] {
+            let mut b = Board::new();
+            let plan = in_lane(msg("ws", "laptop", "t", MsgKind::Plan), "x");
+            b.post(&plan).unwrap();
+            let r1 = in_lane(reply("laptop", &b.ms(&plan)), "x");
+            let r2 = in_lane(reply("laptop", &b.ms(&plan)), "x");
+            b.post(&r1).unwrap();
+            b.post(&r2).unwrap();
+            let mut recs = Vec::new();
+            if acks_first {
+                recs.push(status("ws", &r1.id, Status::Done));
+                recs.push(status("ws", &r2.id, Status::Done));
+            }
+            let close = in_lane(msg("ws", "laptop", "t", MsgKind::CloseTask), "x");
+            recs.push(Record::Message(close.clone()));
+            if !acks_first {
+                recs.push(status("ws", &r1.id, Status::Done));
+                recs.push(status("ws", &r2.id, Status::Done));
+            }
+            b.commit(recs).unwrap();
+            assert!(b.state.task("t").unwrap().closed);
+            for r in [&r1, &r2] {
+                assert_eq!(b.ms(r).status, Status::Done);
+                assert!(b.ms(r).settled);
+            }
+            assert!(b.state.task("t").unwrap().claimants.is_empty());
+        }
     }
 
     #[test]
