@@ -2,6 +2,31 @@
 
 All notable changes to `baton` (crate `baton-touch`). Versions follow [Semantic Versioning](https://semver.org/); before 1.0, a breaking change bumps the minor version.
 
+## [0.3.0] - 2026-11-27
+
+For a tracker that drives baton (a task note or issue per baton task; `docs/design.md`, "With a tracker"). No new record type or field, and no new board rule: the new refusals are checks in the commands, run again at the fetched tip after a lost race, so a board written by 0.2.x folds the same. A 0.2.x binary reads a 0.3.0 board, but shows settled messages as open and has no close guard: upgrade every machine together, and reload the `/baton` plugin (step 7 of the skill needs `close --wake`).
+
+### Added
+
+- `baton post --ack ID` (repeatable): close (`done`) messages of the post's task that were addressed to the poster, in the same commit. Rule `ack` refuses a message of another task, another addressee, or one already closed.
+- `baton post --note`: a plain message posted already `done`, a note that wakes nobody. Refused to the human. Needs the network.
+- `baton take <id> --note TEXT`: the claim and a `done` reply note in one commit. The note answers a plan (rule `unanswered-plan`) without waking anyone.
+- `baton close <id> --wake (-m TEXT | --body-file F)`: the reply stays open and wakes the sender, in the same commit as the close. `close` takes `--body-file` too.
+- `--check` on `post`, `take`, `release` and `close`: the validation, secret scan and rules at the fetched tip; prints the records it would write and writes nothing. Exit codes as for the write.
+- `--no-arm` on `post`, `take`, `release` and `close`: write without arming the calling session.
+- `baton arm <id>`: local only; arms the calling session for a claim this machine holds (a new session takes over a claim). Rule `arm` refuses an open, foreign or settled message.
+- `baton task <slug>... [--offline]`: tasks by slug, closed ones too, with lead, lane, plan, close, related, claimants (JSON) and their messages with `settled`.
+- `baton info`: machine, machines, human, version, board URL and clone path, queued posts.
+- JSON: message items carry `settled`; `take --note` and `close` with a reply add `note` / `reply` to the write's item.
+
+### Changed
+
+- **A `close-task` settles its task.** Every message of the task at or before the close, the close itself included, is settled, except messages to the human. Settled messages are not actionable: `inbox` (also `--all`), `wait`, the waiter and the lobby's lane test leave them out. `show` prints `(task closed)` after the status. A message posted after the close is not settled. Before, only the addressee could close a message, so a lead could not end the other machine's stale claims.
+- **Close guard** (rule `close-task-unread`, exit 10): `post --close-task` by an agent is refused while an open message of the task waits for the lead from another author, unless named by `--ack`. `baton human close-task` is not refused.
+- **A close-task wakes a claimant.** It wakes a session armed for the task when its machine held a `working` message in the task at the close, whatever the close's `to` says. Before, a `close-task` never woke anyone.
+- **A later handoff opens a lane.** A non-reply plain message in a planned task, by the task's lead, opens its lane (wakes a lobby session) when nothing else is open for that machine in the lane. A follower's non-reply still does not.
+- The `/baton` skill: step 7 uses `close --wake` for a reply the sender must act on (one command instead of `post` and `close`); the lead side covers `--ack`; a woken session that gets a `close-task` stops that work. Its `allowed-tools` add `task`, `arm` and `info`.
+
 ## [0.2.4] - 2026-11-13
 
 ### Changed
@@ -71,6 +96,8 @@ First release, tried on two machines.
 
 - The `PreToolUse` guard. `baton hook guard` is a no-op, so a leftover hook does not fail tool calls; `baton doctor` warns about one. `baton init` prints a deny rule for edits in the board clone instead.
 
+[0.3.0]: https://github.com/victorkwak/baton-touch/compare/v0.2.4...v0.3.0
+[0.2.4]: https://github.com/victorkwak/baton-touch/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/victorkwak/baton-touch/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/victorkwak/baton-touch/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/victorkwak/baton-touch/compare/v0.2.0...v0.2.1
