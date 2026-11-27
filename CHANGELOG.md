@@ -10,7 +10,7 @@ For a tracker that drives baton (a task note or issue per baton task; `docs/desi
 
 - `baton post --ack ID` (repeatable): close (`done`) messages of the post's task that were addressed to the poster, in the same commit. Rule `ack` refuses a message of another task, another addressee, or one already closed.
 - `baton post --note`: a plain message posted already `done`, a note that wakes nobody. Refused to the human. Needs the network.
-- `baton take <id> --note TEXT`: the claim and a `done` reply note in one commit. The note answers a plan (rule `unanswered-plan`) without waking anyone.
+- `baton take <id> --note TEXT`: the claim and a `done` reply note in one commit. The note answers a plan (rule `unanswered-plan`) without waking anyone. Refused (rule `human-message`) for a message from the human.
 - `baton close <id> --wake (-m TEXT | --body-file F)`: the reply stays open and wakes the sender, in the same commit as the close. `close` takes `--body-file` too.
 - `--check` on `post`, `take`, `release` and `close`: the validation, secret scan and rules at the fetched tip; prints the records it would write and writes nothing. Exit codes as for the write.
 - `--no-arm` on `post`, `take`, `release` and `close`: write without arming the calling session.
@@ -23,8 +23,9 @@ For a tracker that drives baton (a task note or issue per baton task; `docs/desi
 
 - **A `close-task` settles its task.** Every message of the task at or before the close, the close itself included, is settled, except messages to the human. Settled messages are not actionable: `inbox` (also `--all`), `wait`, the waiter and the lobby's lane test leave them out. `show` prints `(task closed)` after the status. A message posted after the close is not settled. Before, only the addressee could close a message, so a lead could not end the other machine's stale claims.
 - **Close guard** (rule `close-task-unread`, exit 10): `post --close-task` by an agent is refused while an open message of the task waits for the lead from another author, unless named by `--ack`. `baton human close-task` is not refused.
-- **A close-task wakes a claimant.** It wakes a session armed for the task when its machine held a `working` message in the task at the close, whatever the close's `to` says. Before, a `close-task` never woke anyone.
+- **A close-task wakes a claimant.** It wakes a session armed for the task when its machine held a `working` message in the task at the close, whatever the close's `to` says. Its wake line starts with `Board: close-task <id>` and says the task closed while this machine held a claim. Before, a `close-task` never woke anyone.
 - **A later handoff opens a lane.** A non-reply plain message in a planned task, by the task's lead, opens its lane (wakes a lobby session) when nothing else is open for that machine in the lane. A follower's non-reply still does not.
+- `baton init` prints allow rules for `baton task`, `baton arm` and `baton info` too.
 - The `/baton` skill: step 7 uses `close --wake` for a reply the sender must act on (one command instead of `post` and `close`); the lead side covers `--ack`; a woken session that gets a `close-task` stops that work. Its `allowed-tools` add `task`, `arm` and `info`.
 
 ## [0.2.4] - 2026-11-13

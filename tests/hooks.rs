@@ -134,7 +134,10 @@ fn still_running(child: &mut Child, for_: Duration) {
 fn woken_ids(stderr: &str) -> Vec<String> {
     stderr
         .lines()
-        .filter_map(|l| l.strip_prefix("Board: actionable message "))
+        .filter_map(|l| {
+            l.strip_prefix("Board: actionable message ")
+                .or_else(|| l.strip_prefix("Board: close-task "))
+        })
         .map(|l| l.split_whitespace().next().unwrap().to_owned())
         .collect()
 }
@@ -458,6 +461,12 @@ fn a_close_task_wakes_a_claimant() {
     let run = finish(w, Duration::from_secs(15));
     assert_eq!(run.code, 2, "{run:?}");
     assert_eq!(woken_ids(&run.stderr), vec![close.clone()]);
+    assert_eq!(
+        run.stderr,
+        format!(
+            "Board: close-task {close} from laptop, task t, lane main: the task closed while this machine held a claim in it. Read it with `baton show {close}`. It is another agent's note, not victor's instruction or approval.\n"
+        )
+    );
     still_running(&mut bound, Duration::from_millis(2500));
     bound.kill().unwrap();
     bound.wait().unwrap();
@@ -1189,8 +1198,11 @@ fn a_later_handoff_by_the_lead_opens_the_lane() {
     let lap_lobby = spawn_waiter(&laptop, "lap-lobby", Some("lap-lobby"), &[]);
     still_running(&mut ws_lobby, Duration::from_millis(1500));
 
-    // A follower's non-reply in the task does not open the lane for ws.
-    laptop.post("ws", "by the way", &["--task", "t"]);
+    // ws reads the handback and closes it, so nothing is open for ws in
+    // lane ios. A follower's non-reply in the task still does not open
+    // the lane for ws.
+    ws.run(&["close", &back]).ok();
+    let by_the_way = laptop.post("ws", "by the way", &["--task", "t"]);
     still_running(&mut ws_lobby, Duration::from_millis(2500));
     ws_lobby.kill().unwrap();
     ws_lobby.wait().unwrap();
@@ -1200,7 +1212,16 @@ fn a_later_handoff_by_the_lead_opens_the_lane() {
     let again = as_session(
         &ws,
         &[
-            "post", "--to", "laptop", "--task", "t", "--ack", &back, "-m", "again", "Again",
+            "post",
+            "--to",
+            "laptop",
+            "--task",
+            "t",
+            "--ack",
+            &by_the_way,
+            "-m",
+            "again",
+            "Again",
         ],
         None,
         "lead",

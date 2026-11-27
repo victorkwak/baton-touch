@@ -77,6 +77,21 @@ fn init_writes_config_clones_and_prints_settings() {
             .ends_with(" hook wait --timeout 604800")
     );
     assert!(s["hooks"].get("PreToolUse").is_none(), "{s}");
+    let allow: Vec<&str> = s["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for cmd in [
+        "inbox", "show", "tasks", "task", "wait", "doctor", "post", "take", "close", "release",
+        "arm", "info",
+    ] {
+        assert!(
+            allow.contains(&format!("Bash(baton {cmd}:*)").as_str()),
+            "{cmd}: {allow:?}"
+        );
+    }
     let deny = s["permissions"]["deny"][0].as_str().unwrap();
     assert!(
         deny.starts_with("Edit(//") && deny.ends_with("/board/**)"),

@@ -1451,6 +1451,21 @@ fn take_with_a_note_is_one_commit_and_answers_the_plan() {
     // An empty note is refused.
     let p2 = ws.post("laptop", "p2", &["--task", "v"]);
     laptop.run(&["take", &p2, "--note", " "]).code(1);
+    // A note to the human cannot be posted done: refused, nothing written,
+    // also with --check. A plain take still works.
+    let mut human = ws.clone();
+    human.agent = false;
+    if let Some(from_human) = human_post(&human, "laptop", "from the human") {
+        let before = net.history().len();
+        for extra in [&[][..], &["--check"][..]] {
+            let mut a = vec!["take", from_human.as_str(), "--note", "taken"];
+            a.extend_from_slice(extra);
+            let err = laptop.run(&a).code(10);
+            assert!(err.contains("rule human-message"), "{err}");
+        }
+        assert_eq!(net.history().len(), before);
+        laptop.run(&["take", &from_human]).ok();
+    }
 }
 
 #[test]
@@ -1572,4 +1587,15 @@ fn info_reports_the_setup() {
         "{out}"
     );
     assert!(out.contains("ws\tws,laptop\tvictor\t"), "{out}");
+}
+
+/// A post by the human at a terminal (through `script`); `None` without it.
+fn human_post(human: &Machine, to: &str, subject: &str) -> Option<String> {
+    if !has_script() {
+        eprintln!("skipped: no `script` to provide a TTY");
+        return None;
+    }
+    let (code, out) = on_tty(human, &[], &format!("post --to {to} -m body '{subject}'"))?;
+    assert_eq!(code, 0, "{out}");
+    Some(out.trim().to_owned())
 }

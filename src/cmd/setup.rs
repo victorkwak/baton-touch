@@ -106,7 +106,10 @@ pub fn claude_settings(exe: &Path, board: &Path) -> Value {
                 "Bash(baton post:*)",
                 "Bash(baton take:*)",
                 "Bash(baton close:*)",
-                "Bash(baton release:*)"
+                "Bash(baton release:*)",
+                "Bash(baton task:*)",
+                "Bash(baton arm:*)",
+                "Bash(baton info:*)"
             ],
             "deny": [format!("Edit(//{board}/**)")]
         }

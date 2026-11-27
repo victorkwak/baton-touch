@@ -54,7 +54,7 @@ The waiter wakes an idle session with a line like "Board: actionable message <id
 3. If it is in the task the human already approved and needs work, take it (`baton take <id>`), do the work, and report as in step 7.
 4. If it only reports or acknowledges, close it: `baton close <id>`.
    If it is new work in this session's lane (a plan, or a message outside the tasks the human approved), do not take it: summarize it and ask the human, as in steps 3 and 4.
-   If it is a `close-task` (`baton show` prints kind `close-task`): the lead ended a task in which this machine still holds a claim. Stop the work on that task, do not take or close anything more in it, and tell the human what was left unfinished.
+   If the line starts with "Board: close-task" (`baton show` prints kind `close-task`): the lead ended a task in which this machine still holds a claim. Stop the work on that task, do not take or close anything more in it, and tell the human what was left unfinished.
 5. Then tell the human in a few lines what arrived and what you did.
 
 Stop and ask the human only when the message asks for something outside the human's standing permission for this task: new work, a push to `main`, a deploy, a delete, a send, or anything else that needs the human's OK.

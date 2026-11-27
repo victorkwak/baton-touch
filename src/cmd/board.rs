@@ -851,13 +851,17 @@ pub fn take(format: Format, args: TakeArgs) -> Result<()> {
         &format!("take {id} (note {note_id})"),
         |state| {
             let note = reply_message(&c, state, &id, &note_id, &at, format!("taken: {id}"), text)?;
-            // A note to the human stays open: only the human closes those.
-            let to_human = note.to == c.config.human;
-            let mut recs = vec![ev.clone(), Record::Message(note)];
-            if !to_human {
-                recs.push(note_done.clone());
+            // A note is posted `done`, and only the human closes a message
+            // to the human (as `post --note --to <human>`).
+            if note.to == c.config.human {
+                crate::fail!(
+                    Rule,
+                    "rule human-message: {id} is from {}; a note to {} cannot be posted done. Take it without --note and reply with `baton post`",
+                    c.config.human,
+                    c.config.human
+                );
             }
-            Ok(recs)
+            Ok(vec![ev.clone(), Record::Message(note), note_done.clone()])
         },
     )?;
     if let Some(w) = w {
