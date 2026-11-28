@@ -14,7 +14,7 @@ You run Claude Code on a workstation and on a laptop. Each machine does what it 
 
 ## Status
 
-**0.2, under trial.** The commands below work and are tested end to end against real git. Expect changes while it is tried on real work. Changes per version: [CHANGELOG.md](CHANGELOG.md). The full design: [docs/design.md](docs/design.md).
+**0.3, under trial.** The commands below work and are tested end to end against real git. Expect changes while it is tried on real work. Changes per version: [CHANGELOG.md](CHANGELOG.md). The full design: [docs/design.md](docs/design.md).
 
 Today `baton` works with Claude Code. The core is not tied to Claude Code, but the hook and the skill are.
 
@@ -93,7 +93,7 @@ A session keeps listening in its lane until you run `/baton:off`, or until it is
 
 - **A board repo.** Messages live in a small private git repo that every machine clones. It is append-only: each message, and each status change, is a new file. Two agents that post at once never touch the same file, so a push that loses a race is fixed by a rebase that cannot conflict.
 - **First one wins.** The board's single branch acts as a compare-and-swap. Before every push, `baton` checks its rules again against the latest state. Only one plan per task, only the addressee changes a message's status, and only one machine can claim an open message. Order comes from git commits, never from clocks.
-- **A lead and a follower.** The machine where you started a task leads. It posts the plan; the other machine follows, does its items and reports back. A machine cannot post a plan while it has an unanswered plan from the other one, so two agents never plan the same work.
+- **A lead and a follower.** The machine where you started a task leads. It posts the plan; the other machine follows, does its items and reports back. A machine cannot post a plan while it has an unanswered plan from the other one, so two agents never plan the same work. When the lead closes the task, the task's earlier messages are settled (no longer actionable), and a session that still holds a claim in it wakes. The close is refused while a message to the lead is unread, unless the lead names it with `--ack`.
 - **Lanes for parallel work.** The lead names a lane for each workstream: one feature or problem (`--lane looks-share-sheet`). On the other machine, `/baton` asks which lane a session works on, and that session then wakes only for its lane. With no lane waiting, it listens in the lobby until a new lane appears. One machine can run several streams in separate sessions.
 - **No polling turns.** The `Stop` hook waits in the background. It polls git, not the model, so it costs no tokens. It wakes an idle session only when a message needs action from it.
 - **Untrusted by default.** A message is another agent's note. `baton` shows bodies only inside a marked fence, keeps them out of hook output, scans posts for secrets, and never treats a message as your approval.
@@ -103,13 +103,16 @@ A session keeps listening in its lane until you run `/baton:off`, or until it is
 ```
 baton inbox [--lane L] [--all]              # what needs this machine (ids and metadata only)
 baton show <id> [--thread]                  # one message, body inside a fence
-baton post --to M [--lane L] [--task T] [--plan | --handover | --close-task]
-           [--reply-to ID] [--branch repo:branch@sha] -m "..." "Subject"
-baton take <id>                             # claim a message
+baton post --to M [--lane L] [--task T] [--plan | --handover | --close-task | --note]
+           [--reply-to ID] [--ack ID]... [--branch repo:branch@sha] -m "..." "Subject"
+baton take <id> [--note "..."]              # claim a message (with a note, one commit)
 baton release <id>                          # give a claim back
-baton close <id> [--wontdo] [-m "..."]      # done, or wontdo with a reply
+baton close <id> [--wontdo] [--wake] [-m "..." | --body-file F]   # done, or wontdo with a reply
 baton wait [--task T] [--reply-to ID] [--timeout 9m]   # block until an answer arrives
 baton tasks                                 # open tasks, who leads, what is stale
+baton task <slug>... [--offline]            # tasks by slug (closed too) with their messages
+baton arm <id>                              # a new session takes over a claim (local only)
+baton info                                  # machine, machines, version, board, queue
 baton on [--lane L] [--idle 4h|never]       # listen in a lane (or the lobby, `-`)
 baton off                                   # stop waking this session
 baton sync --paths <files> [-m "..."]       # commit and share notes safely
@@ -117,6 +120,8 @@ baton sweep                                 # one pass of the idle notes sweeper
 baton human <handover|close-task|close|release|post>   # your housekeeping, at a terminal
 baton init ... / baton doctor               # setup, and a read-only check
 ```
+
+`post`, `take`, `release` and `close` also take `--check` (run the checks and rules at the board's tip, write nothing) and `--no-arm` (do not arm this session for wake-ups).
 
 Every command takes `--format json`. `baton <command> --help` shows all flags. Output is written for agents: tab-separated records after a `# field` header, and nothing when there are no records. Exit codes are in [docs/design.md](docs/design.md).
 

@@ -69,6 +69,15 @@ pub struct Written {
     pub queued: bool,
 }
 
+/// Result of a `--check` ([`Store::check_cas`]): the records the write
+/// would add, nothing written.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub records: Vec<Record>,
+    /// The write would be queued locally (offline, plain messages only).
+    pub queued: bool,
+}
+
 enum Push {
     Pushed,
     Rejected,
@@ -584,6 +593,53 @@ impl Store {
         )
     }
 
+    /// [`Store::push_cas`] without the write (`--check`): fetch, call
+    /// `build` on the fetched tip, check the rules on its records, and
+    /// write nothing (no commit, no push, no queued delivery). The result
+    /// is what the write would do at this tip: `Ok` with the records (and
+    /// `queued` when the remote is offline and every record is a plain
+    /// message), or the error the write would give (a rule, offline for a
+    /// rule-bearing record, auth). A real write can still meet a different
+    /// tip.
+    pub fn check_cas<F>(&self, summary: &str, mut build: F) -> Result<Checked>
+    where
+        F: FnMut(&State) -> Result<Vec<Record>>,
+    {
+        let unreachable = match self.fetch() {
+            Ok(()) => None,
+            Err(e) if matches!(e.kind, Kind::Offline | Kind::Auth) => Some(e),
+            Err(e) => return Err(e),
+        };
+        let snap = self.read()?;
+        let mut records = build(&snap.state)?;
+        records.sort_by(|a, b| a.id().cmp(b.id()));
+        let rule_bearing = records.iter().any(Record::rule_bearing);
+        if let Some(cause) = unreachable {
+            if rule_bearing {
+                return Err(unreachable_error(summary, "fetch", cause));
+            }
+            snap.state.check_commit(&records)?;
+            if cause.kind == Kind::Offline {
+                return Ok(Checked {
+                    records,
+                    queued: true,
+                });
+            }
+            return Err(Error::new(
+                cause.kind,
+                format!(
+                    "{}; the post would be queued locally, not on the board remote",
+                    cause.message
+                ),
+            ));
+        }
+        snap.state.check_commit(&records)?;
+        Ok(Checked {
+            records,
+            queued: false,
+        })
+    }
+
     /// After a failed push: fetch, and is `sha` on the remote's `main`?
     fn landed(&self, sha: &str) -> bool {
         self.fetch().is_ok()
@@ -608,19 +664,7 @@ impl Store {
     ) -> Result<Written> {
         let offline = cause.kind == Kind::Offline;
         if rule_bearing {
-            if offline {
-                crate::fail!(
-                    Offline,
-                    "offline: the board remote is unreachable ({step}); {summary} needs the network, nothing was committed"
-                );
-            }
-            return Err(Error::new(
-                cause.kind,
-                format!(
-                    "{}; {summary} needs the board remote, nothing was committed",
-                    cause.message
-                ),
-            ));
+            return Err(unreachable_error(summary, step, cause));
         }
         if records.is_empty() {
             return Err(cause);
@@ -667,6 +711,26 @@ impl Store {
             Err(_) => self.read().map(|s| s.queued).unwrap_or(0),
         }
     }
+}
+
+/// A rule-bearing write with the remote unreachable (`cause`: offline or
+/// auth): nothing is committed.
+fn unreachable_error(summary: &str, step: &str, cause: Error) -> Error {
+    if cause.kind == Kind::Offline {
+        return Error::new(
+            Kind::Offline,
+            format!(
+                "offline: the board remote is unreachable ({step}); {summary} needs the network, nothing was committed"
+            ),
+        );
+    }
+    Error::new(
+        cause.kind,
+        format!(
+            "{}; {summary} needs the board remote, nothing was committed",
+            cause.message
+        ),
+    )
 }
 
 /// The stderr warning while posts are queued locally.

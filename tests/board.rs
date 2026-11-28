@@ -540,6 +540,8 @@ fn the_human_at_a_terminal_closes_and_hands_over() {
     assert_eq!(code, 0, "{out}");
     let tasks = rows(&laptop.run(&["tasks"]).ok());
     assert_eq!(tasks[0][..2], ["t", "laptop"]);
+    // The plan is still open for laptop, the lead now: the close guard
+    // (`close-task-unread`) is for agents, never for the human.
     let (code, out) = tty("human close-task t");
     assert_eq!(code, 0, "{out}");
     assert_eq!(laptop.run(&["tasks"]).ok(), "");
@@ -769,7 +771,7 @@ fn tasks_show_leads_handovers_and_branch_owners() {
         ])
         .code(10);
     assert!(err.contains("rule lead"), "{err}");
-    ws.post(
+    let handover = ws.post(
         "laptop",
         "yours now",
         &[
@@ -788,7 +790,20 @@ fn tasks_show_leads_handovers_and_branch_owners() {
     assert_eq!(r.len(), 1);
     assert_eq!(r[0][..3], ["board", "laptop", plan.as_str()]);
     assert_eq!(r[0][8], "baton:feat/board=laptop");
-    laptop.post("ws", "done", &["--task", "board", "--close-task"]);
+    // The plan and the handover still wait for laptop: the close names them.
+    laptop.post(
+        "ws",
+        "done",
+        &[
+            "--task",
+            "board",
+            "--close-task",
+            "--ack",
+            &plan,
+            "--ack",
+            &handover,
+        ],
+    );
     assert_eq!(ws.run(&["tasks"]).ok(), "");
 }
 
@@ -1196,4 +1211,391 @@ fn lanes_follow_the_task_and_filter_the_inbox() {
         .unwrap()
         .clone();
     assert_eq!(wontdo["lane"], "web");
+}
+
+/// Record ids added by the newest commit on the remote, sorted, with their
+/// directory (`messages` or `events`).
+fn last_commit_records(net: &Net) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> =
+        git(&net.bare, &["show", "--name-only", "--format=", "main"])
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (dir, file) = l.split_once('/').unwrap();
+                (file.split('.').next().unwrap().to_owned(), dir.to_owned())
+            })
+            .collect();
+    v.sort();
+    v
+}
+
+/// A message's status and `settled`, after a fetch (`show` reads the local
+/// copy when it knows the id).
+fn json_status(m: &Machine, id: &str) -> (String, bool) {
+    m.run(&["inbox"]).ok();
+    let v = m.run(&["--format", "json", "show", id]).json();
+    let item = &v["items"][0];
+    (
+        item["status"].as_str().unwrap().to_owned(),
+        item["settled"].as_bool().unwrap(),
+    )
+}
+
+#[test]
+fn close_task_settles_and_the_guard_needs_acks() {
+    let (net, ws, laptop) = pair();
+    let plan = ws.post("laptop", "plan", &["--task", "t", "--plan", "--lane", "x"]);
+    laptop.run(&["take", &plan]).ok();
+    let r1 = laptop.post("ws", "result", &["--task", "t", "--reply-to", &plan]);
+    let r2 = laptop.post("any", "anyone", &["--task", "t"]);
+    let ask = laptop.post(HUMAN, "decide", &["--task", "t"]);
+    // The lead's note to itself never counts as unread.
+    ws.post("ws", "note to self", &["--task", "t"]);
+    let other = laptop.post("ws", "other task", &["--task", "u"]);
+    let close = |extra: &[&str]| {
+        let mut a = vec![
+            "post",
+            "--to",
+            "laptop",
+            "--task",
+            "t",
+            "--close-task",
+            "-m",
+            "bye",
+        ];
+        a.extend_from_slice(extra);
+        a.push("closed");
+        ws.run(&a)
+    };
+    let err = close(&[]).code(10);
+    assert!(err.contains("rule close-task-unread"), "{err}");
+    assert!(err.contains(&r1) && err.contains(&r2), "{err}");
+    assert!(!err.contains(&ask) && !err.contains(&plan), "{err}");
+    let err = close(&["--ack", &r1]).code(10);
+    assert!(err.contains(&r2) && !err.contains(&r1), "{err}");
+
+    // --ack refusals: another task, another addressee, closed, unknown.
+    let err = close(&["--ack", &r1, "--ack", &other]).code(10);
+    assert!(err.contains("rule ack"), "{err}");
+    let err = close(&["--ack", &r1, "--ack", &r2, "--ack", &plan]).code(10);
+    assert!(err.contains("rule ack") && err.contains("laptop"), "{err}");
+    close(&["--ack", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).code(12);
+
+    // --check passes and writes nothing; the close writes one commit.
+    let before = net.history().len();
+    let out = close(&["--ack", &r1, "--ack", &r2, "--check"]).ok();
+    assert!(out.starts_with("# id\trecord\t"), "{out}");
+    assert_eq!(rows(&out).len(), 3, "{out}");
+    assert_eq!(net.history().len(), before);
+    let closed = close(&["--ack", &r1, "--ack", &r2]).ok().trim().to_owned();
+    assert_eq!(net.history().len(), before + 1);
+    assert_eq!(json_status(&laptop, &r1), ("done".into(), true));
+    assert_eq!(json_status(&laptop, &r2), ("done".into(), true));
+
+    // Settled: the plan (still working for laptop) and the close itself
+    // leave every inbox; the message to the human stays.
+    assert_eq!(json_status(&laptop, &plan), ("working".into(), true));
+    assert_eq!(json_status(&laptop, &closed), ("open".into(), true));
+    assert_eq!(laptop.inbox_ids(false), Vec::<String>::new());
+    assert_eq!(ws.inbox_ids(false), vec![other.clone()]);
+    assert_eq!(ws.inbox_ids(true), vec![ask.clone(), other]);
+    let shown = laptop.run(&["show", &plan]).ok();
+    assert!(shown.contains("\tworking (task closed)\t"), "{shown}");
+    // Status events on a settled message stay legal.
+    laptop.run(&["close", &plan]).ok();
+    // A message posted after the close is not settled.
+    let late = laptop.post("ws", "late", &["--task", "t"]);
+    assert_eq!(json_status(&ws, &late), ("open".into(), false));
+    assert!(ws.inbox_ids(false).contains(&late));
+}
+
+#[test]
+fn a_reply_that_lands_before_the_close_is_caught_at_the_tip() {
+    let (net, ws, laptop) = pair();
+    let plan = ws.post("laptop", "plan", &["--task", "t", "--plan", "--lane", "x"]);
+    laptop.run(&["take", &plan]).ok();
+    ws.run(&["inbox"]).ok();
+    let log = slow_remote(&net);
+    // laptop's reply starts first and holds the remote; ws's close builds
+    // on the tip before it, loses the ref update, and its retry sees the
+    // reply at the fetched tip.
+    let lap = laptop.clone();
+    let reply = thread::spawn(move || {
+        lap.run(&["post", "--to", "ws", "--task", "t", "-m", "r", "late reply"])
+    });
+    thread::sleep(Duration::from_millis(150));
+    let r = ws.run(&[
+        "post",
+        "--to",
+        "laptop",
+        "--task",
+        "t",
+        "--close-task",
+        "-m",
+        "x",
+        "closed",
+    ]);
+    let reply = reply.join().unwrap();
+    assert_eq!(reply.code, 0, "{reply:?}");
+    assert_eq!(r.code, 10, "{r:?}");
+    assert!(r.stderr.contains("rule close-task-unread"), "{r:?}");
+    let pushes = std::fs::read_to_string(&log).unwrap().lines().count();
+    assert!(pushes >= 2, "the pushes did not overlap ({pushes})");
+    assert!(ws.run(&["tasks"]).ok().contains("\tws\t"));
+}
+
+#[test]
+fn check_writes_nothing_and_exits_as_the_write_would() {
+    let (net, ws, laptop) = pair();
+    let plan = ws.post("laptop", "plan", &["--task", "t", "--plan", "--lane", "x"]);
+    let q = ws.post("laptop", "q", &["--task", "t"]);
+    laptop.run(&["inbox"]).ok();
+    let before = net.history().len();
+    let local_main = |m: &Machine| git(&m.clone_dir(), &["rev-parse", "refs/heads/main"]);
+    let lap_main = local_main(&laptop);
+
+    // Passing checks print the records and write nothing.
+    let out = laptop.run(&["take", &plan, "--check"]).ok();
+    let r = rows(&out);
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        r[0][1..],
+        [
+            "status",
+            "laptop",
+            "-",
+            "-",
+            "-",
+            "-",
+            plan.as_str(),
+            "working"
+        ]
+    );
+    let out = laptop
+        .run(&["take", &plan, "--note", "taken", "--check"])
+        .ok();
+    assert_eq!(rows(&out).len(), 3, "{out}");
+    laptop
+        .run(&["close", &q, "--wake", "-m", "r", "--check"])
+        .ok();
+    let v = laptop
+        .run(&[
+            "--format", "json", "post", "--to", "ws", "--task", "t", "--note", "-m", "n",
+            "--check", "s",
+        ])
+        .json();
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    assert_eq!(v["items"][0]["check"], true);
+    // Rules and secrets: the write's exit codes.
+    let err = laptop
+        .run(&[
+            "post", "--to", "ws", "--task", "u", "--plan", "--lane", "y", "-m", "x", "--check", "p",
+        ])
+        .code(10);
+    assert!(err.contains("rule unanswered-plan"), "{err}");
+    laptop.run(&["release", &plan, "--check"]).code(10);
+    let token = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+    laptop
+        .run(&["post", "--to", "ws", "-m", &token, "--check", "s"])
+        .code(11);
+    laptop
+        .run(&["take", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--check"])
+        .code(12);
+    assert_eq!(net.history().len(), before);
+    assert_eq!(local_main(&laptop), lap_main);
+
+    // Offline: a rule-bearing check exits 30; a plain one would queue
+    // (exit 0), and queues nothing.
+    laptop.set_board(OFFLINE_URL, TWO);
+    laptop.run(&["take", &plan, "--check"]).code(30);
+    laptop
+        .run(&["post", "--to", "ws", "--note", "-m", "x", "--check", "s"])
+        .code(30);
+    let r = laptop.run(&["post", "--to", "ws", "-m", "x", "--check", "s"]);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(r.stderr.contains("queued locally"), "{r:?}");
+    assert_eq!(local_main(&laptop), lap_main);
+    laptop.set_board(&net.url(), TWO);
+    assert_eq!(
+        laptop.run(&["info", "--format", "json"]).json()["items"][0]["queued"],
+        0
+    );
+    assert_eq!(net.history().len(), before);
+}
+
+#[test]
+fn take_with_a_note_is_one_commit_and_answers_the_plan() {
+    let (net, ws, laptop) = pair();
+    let plan = ws.post("laptop", "plan", &["--task", "t", "--plan", "--lane", "x"]);
+    let before = net.history().len();
+    let v = laptop
+        .run(&["--format", "json", "take", &plan, "--note", "taken"])
+        .json();
+    assert_eq!(net.history().len(), before + 1);
+    let note = v["items"][0]["note"].as_str().unwrap().to_owned();
+    // In id order: the claim, the note, then the note's own `done`.
+    let recs = last_commit_records(&net);
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    assert_eq!(recs[1], (note.clone(), "messages".to_owned()));
+    assert!(recs[0].1 == "events" && recs[2].1 == "events", "{recs:?}");
+    let last = git(
+        &net.bare,
+        &["show", &format!("main:events/{}.json", recs[2].0)],
+    );
+    assert!(last.contains(&note) && last.contains("done"), "{last}");
+    assert_eq!(json_status(&ws, &plan), ("working".into(), false));
+    assert_eq!(json_status(&ws, &note), ("done".into(), false));
+    assert!(ws.inbox_ids(false).is_empty(), "the note wakes nobody");
+    // The note answers the plan: laptop can post a plan of its own.
+    laptop.post("ws", "mine", &["--task", "u", "--plan", "--lane", "y"]);
+    // An empty note is refused.
+    let p2 = ws.post("laptop", "p2", &["--task", "v"]);
+    laptop.run(&["take", &p2, "--note", " "]).code(1);
+    // A note to the human cannot be posted done: refused, nothing written,
+    // also with --check. A plain take still works.
+    let mut human = ws.clone();
+    human.agent = false;
+    if let Some(from_human) = human_post(&human, "laptop", "from the human") {
+        let before = net.history().len();
+        for extra in [&[][..], &["--check"][..]] {
+            let mut a = vec!["take", from_human.as_str(), "--note", "taken"];
+            a.extend_from_slice(extra);
+            let err = laptop.run(&a).code(10);
+            assert!(err.contains("rule human-message"), "{err}");
+        }
+        assert_eq!(net.history().len(), before);
+        laptop.run(&["take", &from_human]).ok();
+    }
+}
+
+#[test]
+fn post_note_is_done_at_once_and_needs_the_network() {
+    let (net, ws, laptop) = pair();
+    let id = ws.post("laptop", "fyi", &["--note"]);
+    assert_eq!(json_status(&laptop, &id), ("done".into(), false));
+    assert!(laptop.inbox_ids(false).is_empty());
+    let err = ws
+        .run(&["post", "--to", HUMAN, "--note", "-m", "x", "s"])
+        .code(10);
+    assert!(err.contains(HUMAN), "{err}");
+    ws.run(&[
+        "post", "--to", "laptop", "--note", "--plan", "--task", "t", "--lane", "x", "-m", "x", "s",
+    ])
+    .code(2);
+    let before = net.history().len();
+    ws.set_board(OFFLINE_URL, TWO);
+    let main = git(&ws.clone_dir(), &["rev-parse", "refs/heads/main"]);
+    ws.run(&["post", "--to", "laptop", "--note", "-m", "x", "s"])
+        .code(30);
+    assert_eq!(
+        git(&ws.clone_dir(), &["rev-parse", "refs/heads/main"]),
+        main
+    );
+    ws.set_board(&net.url(), TWO);
+    assert_eq!(net.history().len(), before);
+}
+
+#[test]
+fn task_shows_tasks_by_slug_closed_ones_too() {
+    let (_net, ws, laptop) = pair();
+    let p1 = ws.post(
+        "laptop",
+        "plan 1",
+        &[
+            "--task",
+            "t1",
+            "--plan",
+            "--lane",
+            "x",
+            "--related",
+            "[[Tasks/t1]]",
+        ],
+    );
+    let p2 = ws.post(
+        "laptop",
+        "plan 2",
+        &["--task", "t2", "--plan", "--lane", "y"],
+    );
+    laptop.run(&["take", &p2]).ok();
+    let c2 = ws.post("laptop", "closed", &["--task", "t2", "--close-task"]);
+    let v = laptop
+        .run(&["--format", "json", "task", "t2", "nope", "t1", "t2"])
+        .json();
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{v}");
+    let (a, b) = (&items[0], &items[1]);
+    assert_eq!(a["task"], "t2");
+    assert_eq!(a["closed"], true);
+    assert_eq!(a["close"], c2.as_str());
+    assert_eq!(a["claimants"], serde_json::json!(["laptop"]));
+    assert_eq!(a["lead"], "ws");
+    let msgs = a["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert!(msgs.iter().all(|m| m["settled"] == true));
+    assert_eq!(b["task"], "t1");
+    assert_eq!(b["closed"], false);
+    assert_eq!(b["plan"], p1.as_str());
+    assert_eq!(b["lane"], "x");
+    assert_eq!(b["related"], serde_json::json!(["[[Tasks/t1]]"]));
+    assert_eq!(b["messages"][0]["settled"], false);
+    // Text: a task row, then its messages.
+    let out = laptop.run(&["task", "t1"]).ok();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "# task\tlead\tlane\tplan\tclosed\tclose\trelated");
+    assert_eq!(lines[1], format!("t1\tws\tx\t{p1}\tno\t-\t[[Tasks/t1]]"));
+    assert!(lines[2].ends_with("\treply_to\tsettled"), "{out}");
+    assert!(
+        lines[3].starts_with(&p1) && lines[3].ends_with("\t-\tno"),
+        "{out}"
+    );
+    // Unknown slugs print nothing; a bad slug is a usage error.
+    assert_eq!(laptop.run(&["task", "nope"]).ok(), "");
+    laptop.run(&["task", "Bad Slug"]).code(1);
+    // --offline reads the local copy: a task posted meanwhile is not there.
+    ws.post(
+        "laptop",
+        "plan 3",
+        &["--task", "t3", "--plan", "--lane", "z"],
+    );
+    assert_eq!(laptop.run(&["task", "t3", "--offline"]).ok(), "");
+    assert!(laptop.run(&["task", "t3"]).ok().contains("t3\tws\tz"));
+}
+
+#[test]
+fn info_reports_the_setup() {
+    let (_net, ws, _laptop) = pair();
+    // Before the clone exists: the path, nothing queued.
+    let v = ws.run(&["--format", "json", "info"]).json();
+    let i = &v["items"][0];
+    assert_eq!(i["machine"], "ws");
+    assert_eq!(i["machines"], serde_json::json!(TWO));
+    assert_eq!(i["human"], HUMAN);
+    assert_eq!(i["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(i["queued"], 0);
+    assert_eq!(
+        i["board_path"].as_str().unwrap(),
+        ws.clone_dir().to_str().unwrap()
+    );
+    ws.post("laptop", "x", &[]);
+    ws.set_board(OFFLINE_URL, TWO);
+    ws.post("laptop", "queued", &[]);
+    let v = ws.run(&["--format", "json", "info"]).json();
+    assert_eq!(v["items"][0]["queued"], 1);
+    let out = ws.run(&["info"]).ok();
+    assert!(
+        out.starts_with("# machine\tmachines\thuman\tversion\tboard_path\tqueued\n"),
+        "{out}"
+    );
+    assert!(out.contains("ws\tws,laptop\tvictor\t"), "{out}");
+}
+
+/// A post by the human at a terminal (through `script`); `None` without it.
+fn human_post(human: &Machine, to: &str, subject: &str) -> Option<String> {
+    if !has_script() {
+        eprintln!("skipped: no `script` to provide a TTY");
+        return None;
+    }
+    let (code, out) = on_tty(human, &[], &format!("post --to {to} -m body '{subject}'"))?;
+    assert_eq!(code, 0, "{out}");
+    Some(out.trim().to_owned())
 }

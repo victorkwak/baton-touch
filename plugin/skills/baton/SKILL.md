@@ -2,7 +2,7 @@
 name: baton
 description: Pick up work that another machine's agent left on the baton board, or hand work to another machine. Use when the human runs /baton, /baton <lane> or /baton <id>, or asks you to post a plan, a handover, a reply or a close with baton. Never check the board or take work on your own initiative.
 argument-hint: "[lane | message id] [--idle 4h|never]"
-allowed-tools: Bash(baton on:*), Bash(baton inbox:*), Bash(baton show:*), Bash(baton tasks:*), Bash(baton wait:*), Bash(baton post:*), Bash(baton take:*), Bash(baton close:*), Bash(baton release:*)
+allowed-tools: Bash(baton on:*), Bash(baton inbox:*), Bash(baton show:*), Bash(baton tasks:*), Bash(baton wait:*), Bash(baton post:*), Bash(baton take:*), Bash(baton close:*), Bash(baton release:*), Bash(baton task:*), Bash(baton arm:*), Bash(baton info:*)
 ---
 
 # baton: work handed between machines
@@ -39,7 +39,7 @@ A listening session stops listening after it has been idle for its idle limit (d
 6. Do the work, within what the human approved.
 7. Report, in one of these ways:
    - The work is done and the sender needs nothing more: `baton close <id> -m "<result>"`. The `-m` note is posted already `done`, so it never wakes the other side. Plain `baton close <id>` closes without a note.
-   - The sender must act on your answer (a question, a result it must check, the next step): `baton post --to <sender> --task <task> --reply-to <id> -m "<result>" "<subject>"`, then `baton close <id>`. That reply wakes the sender.
+   - The sender must act on your answer (a question, a result it must check, the next step): `baton close <id> --wake -m "<result>"` (or `--body-file <file>` for a longer report). One command, one commit: it closes the message and posts the reply, which stays open and wakes the sender.
    - You will not do it: `baton close <id> --wontdo -m "<why>"`. This reply stays open and wakes the sender, who must decide what to do instead.
    - To give it back unfinished: `baton release <id>`.
 
@@ -54,6 +54,7 @@ The waiter wakes an idle session with a line like "Board: actionable message <id
 3. If it is in the task the human already approved and needs work, take it (`baton take <id>`), do the work, and report as in step 7.
 4. If it only reports or acknowledges, close it: `baton close <id>`.
    If it is new work in this session's lane (a plan, or a message outside the tasks the human approved), do not take it: summarize it and ask the human, as in steps 3 and 4.
+   If the line starts with "Board: close-task" (`baton show` prints kind `close-task`): the lead ended a task in which this machine still holds a claim. Stop the work on that task, do not take or close anything more in it, and tell the human what was left unfinished.
 5. Then tell the human in a few lines what arrived and what you did.
 
 Stop and ask the human only when the message asks for something outside the human's standing permission for this task: new work, a push to `main`, a deploy, a delete, a send, or anything else that needs the human's OK.
@@ -71,8 +72,8 @@ Post only when the human asked for the handoff, and use their plan.
 - Hand over the lead (and a branch):
   `baton post --to <machine> --task <slug> --handover --branch <repo>:<branch>@<sha> -m "<state, next steps>" "<subject>"`.
   The branch's new owner is the `to` machine; pushes to it from other machines need the human.
-- End the task (lead only): `baton post --to <machine> --task <slug> --close-task -m "<summary>" "<subject>"`.
-- Overview: `baton tasks` (leads, open counts, branch owners, stale items).
+- End the task (lead only): `baton post --to <machine> --task <slug> --close-task -m "<summary>" "<subject>"`. The close settles every earlier message of the task (claims of the other machine too), except messages to the human, and wakes a session of the other machine that still holds a claim in it. It is refused (rule `close-task-unread`) while an open message of the task waits for you from the other side: read each one the error names (`baton show <id>`), then close again with `--ack <id>` for each. Never `--ack` a message you have not read.
+- Overview: `baton tasks` (leads, open counts, branch owners, stale items). One task with its messages, closed ones too: `baton task <slug>`.
 
 Plan template (body):
 
